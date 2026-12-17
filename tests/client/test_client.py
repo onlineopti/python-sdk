@@ -764,6 +764,69 @@ async def test_a_cursor_page_fetch_prunes_no_per_tool_state() -> None:
             assert set(client.session._tool_output_schemas) == {"retired", "survivor"}
 
 
+async def test_validate_tool_result_paginates_tools_list_for_later_page_tool() -> None:
+    """Output schema validation paginates tools/list cleanly and caches later-page schemas."""
+    tool_a = Tool(name="a", input_schema={"type": "object"})
+    tool_b = Tool(
+        name="b",
+        input_schema={"type": "object"},
+        output_schema={"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]},
+    )
+    cursors: list[str | None] = []
+    call_count = 0
+
+    async def on_list_tools(ctx: ServerRequestContext, params: types.PaginatedRequestParams | None) -> ListToolsResult:
+        cursor = params.cursor if params else None
+        cursors.append(cursor)
+        if cursor is None:
+            return ListToolsResult(tools=[tool_a], next_cursor="2")
+        return ListToolsResult(tools=[tool_b])
+
+    async def on_call_tool(ctx: ServerRequestContext, params: types.CallToolRequestParams) -> CallToolResult:
+        nonlocal call_count
+        call_count += 1
+        if call_count <= 2:
+            return CallToolResult(content=[], structured_content={"n": "not-an-int"})
+        return CallToolResult(content=[], structured_content={"n": 42})
+
+    server = Server("paged", on_list_tools=on_list_tools, on_call_tool=on_call_tool)
+
+    with anyio.fail_after(5):
+        async with Client(server) as client:
+            with pytest.raises(RuntimeError, match="Invalid structured content returned by tool b"):
+                await client.call_tool("b", {})
+            assert cursors == [None, "2"]
+
+            with pytest.raises(RuntimeError, match="Invalid structured content returned by tool b"):
+                await client.call_tool("b", {})
+            assert cursors == [None, "2"]
+
+            valid = await client.call_tool("b", {})
+            assert valid.structured_content == {"n": 42}
+            assert cursors == [None, "2"]
+
+
+async def test_validate_tool_result_stops_on_repeated_cursor_when_tool_missing() -> None:
+    """Output schema refresh stops immediately if a server repeats a next_cursor without listing the tool."""
+    cursors: list[str | None] = []
+
+    async def on_list_tools(ctx: ServerRequestContext, params: types.PaginatedRequestParams | None) -> ListToolsResult:
+        cursor = params.cursor if params else None
+        cursors.append(cursor)
+        return ListToolsResult(tools=[Tool(name="a", input_schema={"type": "object"})], next_cursor="loop")
+
+    async def on_call_tool(ctx: ServerRequestContext, params: types.CallToolRequestParams) -> CallToolResult:
+        return CallToolResult(content=[], structured_content={"ok": True})
+
+    server = Server("cycling", on_list_tools=on_list_tools, on_call_tool=on_call_tool)
+
+    with anyio.fail_after(5):
+        async with Client(server) as client:
+            result = await client.call_tool("missing", {})
+            assert result.structured_content == {"ok": True}
+            assert cursors == [None, "loop"]
+
+
 def test_client_rejects_handshake_era_mode_at_construction() -> None:
     """A handshake-era protocol-version string passed as `mode=` is rejected by
     `__post_init__` with a hint to use `mode='legacy'` — the version-pin path is

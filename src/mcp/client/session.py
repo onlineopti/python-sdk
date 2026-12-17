@@ -68,6 +68,7 @@ if TYPE_CHECKING:
 DEFAULT_CLIENT_INFO = types.Implementation(name="mcp", version="0.1.0")
 DISCOVER_TIMEOUT_SECONDS = 10.0
 _NOTIFICATION_QUEUE_SIZE: Final = 256
+_TOOL_SCHEMA_PAGE_CAP: Final = 100
 
 logger = logging.getLogger("client")
 
@@ -1163,8 +1164,17 @@ class ClientSession:
                 schema is invalid or has a `$ref` that does not resolve within the schema document.
         """
         if name not in self._tool_output_schemas:
-            # refresh output schema cache
-            await self.list_tools()
+            # Refresh output schema cache across paginated tools/list responses until found.
+            page = await self.list_tools()
+            seen_cursors: set[str] = set()
+            while (
+                name not in self._tool_output_schemas
+                and page.next_cursor is not None
+                and page.next_cursor not in seen_cursors
+                and len(seen_cursors) < _TOOL_SCHEMA_PAGE_CAP
+            ):
+                seen_cursors.add(page.next_cursor)
+                page = await self.list_tools(params=types.PaginatedRequestParams(cursor=page.next_cursor))
 
         output_schema = None
         if name in self._tool_output_schemas:
